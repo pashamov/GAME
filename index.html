@@ -1,0 +1,904 @@
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PIXEL RUNNER — retro 8-bit</title>
+<style>
+  :root{ --bezel:#20222c; --bezel2:#0c0d12; }
+  html,body{height:100%;}
+  body{
+    margin:0; background:#05060a;
+    background:radial-gradient(circle at 50% 40%, #14161f 0%, #05060a 70%);
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    min-height:100vh; gap:14px;
+    font-family:"Courier New",monospace; color:#8fe;
+    -webkit-user-select:none; user-select:none;
+    overflow:hidden;
+  }
+  #wrap{ position:relative; touch-action:none; }
+  canvas{
+    display:block;
+    image-rendering:pixelated; image-rendering:crisp-edges;
+    border-radius:26px;
+    box-shadow:0 0 0 2px #000, 0 18px 50px rgba(0,0,0,.7), 0 0 60px rgba(40,200,200,.08);
+  }
+  .hint{ font-size:12px; letter-spacing:2px; color:#4b6; opacity:.8; text-transform:uppercase;}
+  /* on-screen touch controls — shown only on touch devices */
+  .tc{ display:none; }
+  .tc button{
+    position:absolute; width:60px; height:60px; border-radius:12px;
+    background:rgba(50,70,80,.34); border:2px solid rgba(140,230,230,.38);
+    color:#cfe; font:bold 20px "Courier New",monospace; -webkit-user-select:none; user-select:none;
+    touch-action:none; padding:0;
+  }
+  .tc button:active{ background:rgba(90,230,230,.42); }
+  #b-left{left:14px;bottom:80px;} #b-right{left:148px;bottom:80px;}
+  #b-up{left:81px;bottom:146px;}  #b-down{left:81px;bottom:14px;}
+  #b-digL{right:146px;bottom:80px;} #b-digR{right:14px;bottom:80px;}
+  @media (pointer:coarse){ .tc{ display:block; } .hint{ display:none; } }
+</style>
+
+<div id="wrap">
+  <canvas id="c" width="900" height="600" tabindex="0"></canvas>
+  <div class="tc" id="tc">
+    <button id="b-up">▲</button><button id="b-down">▼</button>
+    <button id="b-left">◀</button><button id="b-right">▶</button>
+    <button id="b-digL">⛏◀</button><button id="b-digR">▶⛏</button>
+  </div>
+</div>
+<div class="hint">← → move &nbsp;·&nbsp; ↑ ↓ climb &nbsp;·&nbsp; Z / X dig &nbsp;·&nbsp; P pause &nbsp;·&nbsp; M mute &nbsp;·&nbsp; Enter start</div>
+
+<script>
+"use strict";
+const CV = document.getElementById('c');
+const ctx = CV.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+// ---------- geometry ----------
+const T = 30;            // tile size (px)
+const W = 28, H = 18;    // grid in tiles  -> 840 x 540 play area
+const OX = 30, OY = 30;  // play-area offset inside the TV screen
+const SPEED = 2;         // px per logic step (divides T)
+const HOLE_LIFE = 380;   // frames a dug hole stays open
+const CLOSE = 54;        // frames over which a hole visibly regrows before it buries/refills
+const CLIMB_DELAY = 130; // frames an enemy sits trapped before climbing out
+const DIG_BUFFER = 16;   // frames a dig request waits for the player to grid-align (>T/SPEED)
+const GRACE = 90;        // frames guards hold still at level start (~1.5s)
+const READY = 120;       // frames the whole world is frozen on "READY?" (~2s, skippable)
+const MAX_LIVES = 6;     // cap for the ♥ HUD row / extra-life bonus
+const BT = 15;           // low-res buffer tile in px: whole field is drawn here...
+const S  = T / BT;       // ...then upscaled ×2 with nearest-neighbor -> one uniform pixel grid
+
+// ---------- palette ----------
+const COL = {
+  screen:'#0d1020',
+  // atmospheric backdrop (dungeon)
+  bgTop:'#141a2e', bgBot:'#070812', bgLine:'rgba(120,140,190,.05)',
+  // brick ramp
+  brickA:'#c25532', brickB:'#7e3016', brickHi:'#f0966a', mortar:'#25100a',
+  // concrete ramp
+  conc:'#6a6a80', concHi:'#9a9ab2', concLo:'#34343f',
+  // ladder ramp (rounded rails)
+  ladder:'#e0a72e', ladderHi:'#ffe27a', ladderLo:'#8a6216',
+  // rope ramp
+  rope:'#d9a63f', ropeHi:'#f4cf6e', ropeLo:'#8a6216',
+  // gold ramp
+  goldA:'#ffe14a', goldB:'#d09420', goldC:'#9c6a13', goldHi:'#fff6c0',
+};
+// sprite tokens: o outline  s skin  k skin-shadow  b body  B body-hi  d body-shadow  t boots  e eye  H helm-hi
+const PLAYER_PAL = { o:'#07131a', s:'#ffd0a4', k:'#c98f68', b:'#3fd8d8', B:'#8bf5f5', d:'#1c8f97', t:'#123240', e:'#0a1420', H:'#c9ffff' };
+const ENEMY_PAL  = { o:'#1a0510', s:'#f0b49c', k:'#b87a62', b:'#e23b52', B:'#ff7d8f', d:'#9c1f34', t:'#2a0a12', e:'#ffe14a', H:'#ff9aa8' };
+
+// ---------- actor sprites (13 wide x 15 tall; 1 char = 1 buffer pixel = 2 screen px) ----------
+// '.' = transparent.  tokens: o outline  s skin  k skin-shadow  b body  B body-hi  d body-shadow
+//                             t boots  e eye  H helm-hi.  Designed right-facing (flipped for left).
+const RUN1 = [   // hero — legs spread, arm forward
+"....oHHo.....","...oHbbHo....","..obbbbbbo...","...osssso....","...osseko....",
+"....ossko....","...oBbbBo....","..oBbbbdo....","..oBbbbdso...","...obbbo.....",
+"...ob.bo.....","..ob..bo.....","..ob...bo....","..ot...to....",".ott...tto...",
+];
+const RUN2 = [   // hero — legs together, arm mid
+"....oHHo.....","...oHbbHo....","..obbbbbbo...","...osssso....","...osseko....",
+"....ossko....","...oBbbBo....","..oBbbbdo....","..oBbbbdo....","...obbbo.....",
+"...obbo......","...obbo......","...obbo......","...otto......","..ottto......",
+];
+const RUN3 = [   // hero — legs spread, arm back
+"....oHHo.....","...oHbbHo....","..obbbbbbo...","...osssso....","...osseko....",
+"....ossko....","...oBbbBo....","..oBbbbdo....",".soBbbbdo....","...obbbo.....",
+"...ob.bo.....","..ob..bo.....","..ob...bo....","..ot...to....",".ott...tto...",
+];
+const RUN4 = RUN2;   // 4-count cycle: spread, together, spread(other arm), together
+const CLIMB1 = [ // hero on ladder — left hand up
+"....oHHo.....","...oHbbHo....","..obbbbbbo...","...osssso....","...osseko....",
+"....ossko....","...oBbbBo....",".s..obbo..s..",".o..obbo..o..","...obbbo.....",
+"...ob.bo.....","...ob.bo.....","...ob.bo.....","...ot.to.....","...ot.to.....",
+];
+const CLIMB2 = [ // hero on ladder — hands swapped, legs shift
+"....oHHo.....","...oHbbHo....","..obbbbbbo...","...osssso....","...osseko....",
+"....ossko....","...oBbbBo....",".o..obbo..s..",".s..obbo..o..","...obbbo.....",
+"...ob.bo.....","...ob.bo.....","..ob..bo.....","..ot..to.....","..ot..to.....",
+];
+const HANG = [   // gripping a rope, legs dangling
+"..s.....s....","..o.....o....","..obbbbbo....","...oHHo......","..oHbbHo.....",
+"..obbbbbo....","...osseko....","...ossko.....","...oBbbo.....","...obbbo.....",
+"...obbbo.....","...od.do.....","...od.do.....","...ot.to.....","...ot.to.....",
+];
+const FALL = [   // arms up, legs splayed
+"..s.....s....","..o.....o....","...oHHo......","..oHbbHo.....","..obbbbbo....",
+"...osseko....","...ossko.....","..soBbbos....","...oBbbo.....","...obbbo.....",
+"...obbbo.....","..od...do....",".od.....do...",".ot.....to...","tt.......tt..",
+];
+const GRUN1 = [  // guard — spiked helm + glowing eye, legs spread
+"...o.o.o.....","..obbbbbo....","..obbbbbbo...","...osssso....","...osseko....",
+"....ossko....","...oBbbBo....","..oBbbbdo....","..oBbbbdso...","...obbbo.....",
+"...ob.bo.....","..ob..bo.....","..ob...bo....","..ot...to....",".ott...tto...",
+];
+const GRUN2 = [  // guard — legs together
+"...o.o.o.....","..obbbbbo....","..obbbbbbo...","...osssso....","...osseko....",
+"....ossko....","...oBbbBo....","..oBbbbdo....","..oBbbbdo....","...obbbo.....",
+"...obbo......","...obbo......","...obbo......","...otto......","..ottto......",
+];
+// frame sets picked by poseFor(); guards reuse the hero climb/hang/fall poses (recolored)
+const HERO  = { run:[RUN1,RUN2,RUN3,RUN4], climb:[CLIMB1,CLIMB2], hang:HANG, fall:FALL, idle:RUN1 };
+const GUARD = { run:[GRUN1,GRUN2],         climb:[CLIMB1,CLIMB2], hang:HANG, fall:FALL, idle:GRUN1 };
+
+// ---------- level data ----------
+// platforms/concrete: [row, colFrom, colTo]   ladders/exit: [col, rowTop, rowBot]
+// ropes: [row, colFrom, colTo]   gold/enemy/player: [col, row]
+const LEVELS = [
+  {
+    platforms:[ [4,5,22], [7,2,12],[7,16,25], [10,5,22], [13,2,25] ],
+    ladders:[ [3,12,16],[24,12,16], [7,9,12],[20,9,12], [10,6,9],[17,6,9], [8,3,6],[19,3,6] ],
+    ropes:[ [6,12,16], [3,9,18] ],
+    gold:[ [10,3],[18,3], [4,6],[22,6],[14,6], [8,9],[19,9], [6,12],[21,12] ],
+    enemies:[ [4,16],[24,16],[14,9] ],
+    player:[13,16],
+    exit:[13,1,16],
+    heart:[5,16],
+  },
+  {
+    platforms:[ [4,2,25], [7,2,11],[7,15,25], [10,2,25], [13,2,11],[13,15,25] ],
+    ladders:[ [2,3,16],[25,3,16], [13,3,16], [7,6,9],[20,6,9], [7,9,12],[20,9,12] ],
+    ropes:[ [6,11,15], [12,11,15] ],
+    gold:[ [4,3],[21,3], [6,6],[19,6], [4,9],[21,9], [6,12],[19,12], [11,12],[15,6] ],
+    enemies:[ [7,16],[18,16],[13,9] ],
+    player:[13,16],
+    exit:[13,1,16],
+    heart:[22,16],
+  },
+  { // L3 — 4 guards; every platform segment touches a full-height ladder (col 2/13/25)
+    platforms:[ [4,2,25], [7,2,12],[7,14,25], [10,2,25], [13,2,12],[13,14,25] ],
+    ladders:[ [2,3,16],[25,3,16], [13,3,16], [7,6,9],[20,6,9] ],
+    ropes:[ [6,11,15], [12,11,15] ],
+    gold:[ [4,3],[24,3], [6,6],[21,6],[13,6], [4,9],[24,9], [6,12],[21,12],[13,12] ],
+    enemies:[ [4,16],[24,16],[9,16],[18,16] ],
+    player:[13,16],
+    exit:[13,1,16],
+    heart:[5,16],
+  },
+  { // L4 — split top & mid floors, ropes bridge the gaps
+    platforms:[ [4,2,10],[4,18,25], [7,2,25], [10,2,10],[10,18,25], [13,2,25] ],
+    ladders:[ [2,3,16],[25,3,16], [13,3,16], [9,6,9],[18,6,9], [9,9,12],[18,9,12] ],
+    ropes:[ [3,10,18], [9,10,18] ],
+    gold:[ [5,3],[22,3], [6,6],[19,6],[13,6], [5,9],[22,9],[13,9], [6,12],[19,12] ],
+    enemies:[ [4,16],[24,16],[10,16],[18,16] ],
+    player:[13,16],
+    exit:[13,1,16],
+    heart:[22,16],
+  },
+  { // L5 — three-way split floors, ropes everywhere, 5 guards (fastest)
+    platforms:[ [4,2,25], [7,2,7],[7,11,17],[7,21,25], [10,2,25], [13,2,7],[13,11,17],[13,21,25] ],
+    ladders:[ [2,3,16],[25,3,16], [13,3,16], [7,6,9],[20,6,9] ],
+    ropes:[ [6,7,11],[6,17,21], [12,7,11],[12,17,21] ],
+    gold:[ [4,3],[13,3],[24,3], [4,6],[13,6],[24,6], [8,9],[18,9], [4,12],[24,12] ],
+    enemies:[ [4,16],[24,16],[9,16],[18,16],[13,9] ],
+    player:[13,16],
+    exit:[13,1,16],
+    heart:[7,16],
+  },
+];
+
+// ---------- world state ----------
+let base, cur, gold, exitCells, goldCount, revealed;
+let player, enemies, holes, holeSet, graceTimer = 0, particles = [];
+let levelIdx = 0, lives = 3, score = 0;
+let state = 'title';   // title | play | over | win
+let frame = 0, flash = 0, shake = 0, paused = false, banner = 0, lifeMsg = 0, readyTimer = 0;
+let bonus = null, heartSpot = null;   // 1UP heart: appears when all gold is grabbed
+let hiScore = 0;
+try { if(typeof localStorage!=='undefined') hiScore = (+localStorage.getItem('pixelrunner.hi')) || 0; } catch(e){}
+
+function cloneGrid(g){ return g.map(r=>r.slice()); }
+
+function buildGrid(d){
+  const g=[]; for(let r=0;r<H;r++) g.push(new Array(W).fill(' '));
+  for(let r=0;r<H;r++){ g[r][0]='='; g[r][W-1]='='; }   // side walls (solid border)
+  for(let c=1;c<W-1;c++) g[H-1][c]='#';                 // ground floor is diggable brick;
+  g[H-1][0]='='; g[H-1][W-1]='=';                       // corners stay solid border
+  (d.concrete||[]).forEach(([r,a,b])=>{ for(let c=a;c<=b;c++) g[r][c]='='; });
+  (d.platforms||[]).forEach(([r,a,b])=>{ for(let c=a;c<=b;c++) g[r][c]='#'; });
+  (d.ladders||[]).forEach(([c,t,b])=>{ for(let r=t;r<=b;r++) g[r][c]='H'; });
+  (d.ropes||[]).forEach(([r,a,b])=>{ for(let c=a;c<=b;c++) if(g[r][c]===' ') g[r][c]='-'; });
+  return g;   // gold lives in its own layer so it never breaks a rope/ladder tile
+}
+
+function loadLevel(idx){
+  const d = LEVELS[idx];
+  base = buildGrid(d);
+  cur  = cloneGrid(base);
+  exitCells = [];
+  const [ec,et,eb] = d.exit;
+  for(let r=et;r<=eb;r++) exitCells.push([r,ec]);
+  revealed = false;
+  gold = []; for(let r=0;r<H;r++) gold.push(new Array(W).fill(false));
+  goldCount = 0;
+  d.gold.forEach(([c,r])=>{ if(!gold[r][c]){ gold[r][c]=true; goldCount++; } });
+  holes = []; holeSet = new Set(); particles = [];
+  graceTimer = GRACE; readyTimer = READY; bonus = null; heartSpot = d.heart || null;
+  player = { x:d.player[0]*T, y:d.player[1]*T, fx:0, fy:0, face:1, anim:'idle', spawn:[d.player[0],d.player[1]] };
+  // `phase` de-syncs the walk cycle: guards step on the same frames, so without it two of them
+  // side by side animate in lockstep and read as one figure.
+  enemies = d.enemies.map(([c,r],i)=>({ x:c*T, y:r*T, fx:0, fy:0, face:-1, anim:'idle',
+                                       trapped:false, trapTimer:0, carry:false, blink:0, phase:i*7, spawn:[c,r] }));
+}
+
+// ---------- tile queries ----------
+const tileAt = (c,r)=> (r<0||r>=H||c<0||c>=W) ? '=' : cur[r][c];
+const isBlocking = (c,r)=>{ const t=tileAt(c,r); return t==='#'||t==='='; };
+const isLadder   = (c,r)=> tileAt(c,r)==='H';
+const isRope     = (c,r)=> tileAt(c,r)==='-';
+// While an actor is mid-transition between tiles it physically COVERS TWO cells. Math.round would
+// teleport it across at the halfway mark; the 7-frame blind spot that opened up let a second guard
+// dive into a pit the first one had already claimed. floor/ceil claims both cells from frame one.
+function guardCovers(e, c, r){
+  return c >= Math.floor(e.x/T) && c <= Math.ceil(e.x/T)
+      && r >= Math.floor(e.y/T) && r <= Math.ceil(e.y/T);
+}
+// is any OTHER guard covering this cell? (guards never block the player — touching one kills)
+const guardAt = (c,r,self)=> enemies.some(e=> e!==self && guardCovers(e,c,r));
+// A dug pit holds ONE guard. It counts as occupied by the guard's *position* (not the delayed
+// `trapped` flag) — so a second guard can't fall into the same pit and the hero runs across the
+// head of whoever is already down there.
+const occupiedPit = (c,r,self)=> holeSet.has(c+','+r) && guardAt(c,r,self);
+
+// ---------- movement (shared by player & enemies) ----------
+// `blocked(c,r)` (optional) marks extra cells as impassable for WALK and CLIMB only — guards pass
+// it so they queue up single-file instead of merging into one sprite. The player never passes it.
+// Gravity deliberately stays terrain-only: letting an actor stand ON another would leave it
+// hovering in mid-air the moment the one below runs off.
+function moveActor(a, I, blocked){
+  I = I || {};
+  const busy = blocked || (()=>false);
+  if(a.x % T !== 0){ a.x += a.fx*SPEED; if(a.x % T === 0) a.fx=0; return; }
+  if(a.y % T !== 0){ a.y += a.fy*SPEED; if(a.y % T === 0) a.fy=0; return; }
+  const col=a.x/T, row=a.y/T;
+
+  // gravity: unsupported -> fall. A guard already in the pit below counts as solid ground.
+  const support = isLadder(col,row) || isRope(col,row) || isBlocking(col,row+1) || isLadder(col,row+1)
+               || occupiedPit(col,row+1,a);
+  if(!support){ a.fy=1; a.y+=SPEED; a.anim='fall'; return; }
+
+  // climb
+  if(I.up && isLadder(col,row) && row>0 && !isBlocking(col,row-1) && !busy(col,row-1)){ a.fy=-1; a.y-=SPEED; a.anim='climb'; return; }
+  if(I.down && !busy(col,row+1)){
+    if(isLadder(col,row+1) && !isBlocking(col,row+1)){ a.fy=1; a.y+=SPEED; a.anim='climb'; return; }
+    if(isRope(col,row) && !isBlocking(col,row+1)){ a.fy=1; a.y+=SPEED; a.anim='fall'; return; }
+  }
+  // walk
+  if(I.left  && col>0   && !isBlocking(col-1,row) && !busy(col-1,row)){ a.fx=-1; a.face=-1; a.x-=SPEED; a.anim='run'; return; }
+  if(I.right && col<W-1 && !isBlocking(col+1,row) && !busy(col+1,row)){ a.fx=1;  a.face=1;  a.x+=SPEED; a.anim='run'; return; }
+  a.anim = isRope(col,row) ? 'hang' : 'idle';
+}
+
+// ---------- digging ----------
+function doDig(dir){
+  if(player.x % T || player.y % T) return false;   // must be grid-aligned
+  const col=player.x/T, row=player.y/T;
+  const tc=col+dir, tr=row+1;
+  if(tc<1 || tc>=W-1 || tr>=H) return false;
+  if(base[tr][tc] !== '#' || cur[tr][tc] !== '#') return false;  // only intact brick
+  if(isBlocking(tc,row)) return false;             // needs open space above the hole
+  cur[tr][tc]=' ';
+  holes.push({ c:tc, r:tr, t:HOLE_LIFE });
+  holeSet.add(tc+','+tr);
+  player.face = dir;
+  fx(tc*BT+7, tr*BT+7, 9, DUST, 1.2); sfx('dig');
+  return true;
+}
+
+function updateHoles(){
+  for(let i=holes.length-1;i>=0;i--){
+    const h=holes[i];
+    if(!h) continue;                             // paranoia: the list can be cleared re-entrantly
+    h.t--;
+    if(h.t<=0){
+      cur[h.r][h.c] = '#';                       // brick has finished growing back
+      holeSet.delete(h.c+','+h.r);
+      fx(h.c*BT+7, h.r*BT+7, 7, DUST, 1.0);
+      // the closing pit eats whoever is still inside
+      const buriesPlayer = Math.round(player.x/T)===h.c && Math.round(player.y/T)===h.r;
+      let ate = buriesPlayer;
+      enemies.forEach(e=>{
+        if(Math.round(e.x/T)===h.c && Math.round(e.y/T)===h.r){ respawnFromTop(e); ate=true; }
+      });
+      if(ate){ shake=Math.max(shake,7); sfx('trap'); }
+      holes.splice(i,1);
+      // killPlayer() -> resetPositions() wipes `holes` mid-iteration, so it must run LAST and
+      // we must stop touching the list right after (this used to throw and freeze the rAF loop).
+      if(buriesPlayer){ killPlayer(); return; }
+    }
+  }
+}
+
+// ---------- enemy AI ----------
+function enemyIntent(e){
+  const col=Math.round(e.x/T), row=Math.round(e.y/T);
+  const pcol=Math.round(player.x/T), prow=Math.round(player.y/T);
+  const I={};
+  if(prow<row && isLadder(col,row) && !isBlocking(col,row-1)){ I.up=1; return I; }
+  if(prow>row && isLadder(col,row+1)){ I.down=1; return I; }
+  if(pcol<col && !isBlocking(col-1,row)){ I.left=1; return I; }
+  if(pcol>col && !isBlocking(col+1,row)){ I.right=1; return I; }
+  // stuck: try a ladder toward the player, else head to the nearest ladder on this row, else shuffle
+  if(prow<row && isLadder(col,row) && !isBlocking(col,row-1)) I.up=1;
+  else if(prow>row && isLadder(col,row+1)) I.down=1;
+  else if(prow!==row){
+    const d=nearestLadderDir(col,row);
+    if(d<0 && !isBlocking(col-1,row)) I.left=1;
+    else if(d>0 && !isBlocking(col+1,row)) I.right=1;
+    else if(!isBlocking(col+1,row)) I.right=1;
+    else if(!isBlocking(col-1,row)) I.left=1;
+  }
+  else if(!isBlocking(col+1,row)) I.right=1;
+  else if(!isBlocking(col-1,row)) I.left=1;
+  return I;
+}
+function nearestLadderDir(col,row){
+  let best=-1, bd=999;
+  for(let c=0;c<W;c++){ if(isLadder(c,row)){ const dd=Math.abs(c-col); if(dd<bd){ bd=dd; best=c; } } }
+  return best<0 ? 0 : (best<col ? -1 : best>col ? 1 : 0);
+}
+
+function updateEnemy(e){
+  if(e.blink>0) e.blink--;
+  if(e.trapped){
+    e.trapTimer--;
+    if(e.trapTimer<=0){                    // climb straight up out of the pit
+      e.x = Math.round(e.x/T)*T;
+      // wait out the frame if a peer is running over the mouth of the pit — otherwise the one
+      // climbing out passes straight through it
+      if(guardAt(e.x/T, Math.floor(e.y/T)-1, e)) return;
+      e.y -= 1;
+      if(e.y % T === 0){
+        const col=e.x/T, row=e.y/T;
+        for(const d of [e.face,-e.face,1,-1]){
+          if(isBlocking(col+d,row+1) && !isBlocking(col+d,row)){ e.x=(col+d)*T; break; }
+        }
+        e.trapped=false;
+      }
+    }
+    return;
+  }
+  // caught by a fresh hole?
+  if(e.x % T===0 && e.y % T===0 && holeSet.has((e.x/T)+','+(e.y/T))){
+    e.trapped=true; e.trapTimer=CLIMB_DELAY; dropGold(e);
+    fx((e.x/T)*BT+7, (e.y/T)*BT+7, 8, DUST, 1.4); sfx('trap'); return;
+  }
+  // start-of-level grace: guards hold position (gravity only) so the player can get set
+  if(enemyStep()) moveActor(e, graceTimer>0 ? {} : enemyIntent(e), (c,r)=>guardAt(c,r,e));
+}
+
+// harder levels -> guards move on more frames (faster). Higher m = faster.
+function enemyStep(){ const m=[3,3,4,5,5][Math.min(levelIdx,4)]; return frame % m !== 0; }
+
+// Gold must never be destroyed: `goldCount` is the contract, so a coin returned to the field has
+// to land somewhere the player can actually reach, and must never merge onto an existing coin
+// (two coins collapsing into one made levels unwinnable). Row 0 is excluded — nobody can stand there.
+function goldCellOk(c,r){
+  if(r<1 || r>=H || c<1 || c>=W-1) return false;
+  if(isBlocking(c,r) || gold[r][c]) return false;
+  if(holeSet.has(c+','+r)) return false;   // an open pit refills -> the coin would be sealed inside the brick
+  return isLadder(c,r) || isRope(c,r) || isBlocking(c,r+1) || isLadder(c,r+1);  // standable/hangable
+}
+function placeGold(c,r){
+  if(goldCellOk(c,r-1)){ gold[r-1][c]=true; return true; }   // classic: pops out on top
+  if(goldCellOk(c,r))  { gold[r][c]=true;   return true; }
+  for(let rad=1; rad<=6; rad++){                             // widen the search around the spot
+    for(let dr=-rad; dr<=rad; dr++) for(let dc=-rad; dc<=rad; dc++){
+      if(Math.max(Math.abs(dr),Math.abs(dc))!==rad) continue;
+      if(goldCellOk(c+dc, r+dr)){ gold[r+dr][c+dc]=true; return true; }
+    }
+  }
+  for(let rr=1;rr<H;rr++) for(let cc=1;cc<W-1;cc++)          // last resort: anywhere valid
+    if(goldCellOk(cc,rr)){ gold[rr][cc]=true; return true; }
+  goldCount--;                                               // nowhere at all -> keep level winnable
+  return false;
+}
+// a guard drops the gold it carries back onto the field
+function dropGold(e){
+  if(!e.carry) return;
+  e.carry=false;
+  placeGold(Math.round(e.x/T), Math.round(e.y/T));
+}
+
+function respawnEnemy(e){ dropGold(e); e.x=e.spawn[0]*T; e.y=e.spawn[1]*T; e.fx=e.fy=0; e.trapped=false; e.blink=0; }
+// Lode Runner-style: a guard buried by a closing pit re-enters from the TOP of its spawn column
+// and falls back down into play (gravity in moveActor), flickering briefly so it reads as a respawn.
+function respawnFromTop(e){
+  dropGold(e);
+  e.x = e.spawn[0]*T; e.y = 0; e.fx=0; e.fy=1; e.trapped=false; e.anim='fall'; e.blink=26;
+  fx(e.spawn[0]*BT+7, 3, 8, DUST, 1.2);
+}
+
+// ---------- deaths / progression ----------
+function killPlayer(){
+  lives--; flash=18; shake=Math.max(shake,10); sfx('death');
+  if(lives<=0){ saveHi(); state='over'; return; }
+  resetPositions();
+}
+function saveHi(){
+  if(score>hiScore){ hiScore=score; try{ if(typeof localStorage!=='undefined') localStorage.setItem('pixelrunner.hi', hiScore); }catch(e){} }
+}
+function resetPositions(){
+  player.x=player.spawn[0]*T; player.y=player.spawn[1]*T; player.fx=player.fy=0;
+  holes.forEach(h=>{ cur[h.r][h.c]='#'; });   // refill open holes FIRST...
+  holes.length=0; holeSet.clear();            // clear IN PLACE — updateHoles may be iterating it
+  enemies.forEach(respawnEnemy);              // ...so dropGold() sees solid ground, never an open pit
+  graceTimer=GRACE; readyTimer=READY;         // same "READY?" beat as a level start
+}
+function revealExit(){
+  revealed=true; flash=24;
+  exitCells.forEach(([r,c])=>{ cur[r][c]='H'; });
+  if(heartSpot) bonus = { c:heartSpot[0], r:heartSpot[1] };   // 1UP appears with the exit
+}
+
+// ---------- sound (WebAudio synth, no files; stub-safe) ----------
+const AC = (typeof AudioContext!=='undefined') ? AudioContext
+         : (typeof webkitAudioContext!=='undefined') ? webkitAudioContext : null;
+let actx = null, muted = false;
+try { if(typeof localStorage!=='undefined') muted = localStorage.getItem('pixelrunner.mute')==='1'; } catch(e){}
+function audioUnlock(){                                   // must run inside a user gesture
+  if(!AC) return;
+  if(!actx){ try { actx = new AC(); } catch(e){ actx=null; return; } }
+  if(actx.state==='suspended') actx.resume();
+}
+function tone(freq,dur,type,vol,slideTo,delay){
+  if(!actx || muted) return;
+  const t0=actx.currentTime+(delay||0);
+  const o=actx.createOscillator(), g=actx.createGain();
+  o.type=type||'square'; o.frequency.setValueAtTime(freq,t0);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(1,slideTo),t0+dur);
+  g.gain.setValueAtTime(0.0001,t0);
+  g.gain.exponentialRampToValueAtTime(vol||0.18,t0+0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001,t0+dur);
+  o.connect(g).connect(actx.destination); o.start(t0); o.stop(t0+dur+0.02);
+}
+function noise(dur,vol){
+  if(!actx || muted) return;
+  const n=Math.floor(actx.sampleRate*dur), buf=actx.createBuffer(1,n,actx.sampleRate), d=buf.getChannelData(0);
+  for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*(1-i/n);
+  const s=actx.createBufferSource(); s.buffer=buf;
+  const g=actx.createGain(); g.gain.value=vol||0.14;
+  s.connect(g).connect(actx.destination); s.start();
+}
+let lastStep=-99;
+function sfx(name){
+  if(!actx || muted) return;
+  switch(name){
+    case 'dig':   noise(0.16,0.16); tone(170,0.12,'square',0.10,90); break;
+    case 'gold':  tone(660,0.07,'square',0.16); tone(990,0.09,'square',0.15,0,0.06); break;
+    case 'trap':  tone(340,0.18,'sawtooth',0.16,80); noise(0.12,0.12); break;
+    case 'step':  if(frame-lastStep<8) return; lastStep=frame; tone(190,0.03,'square',0.05); break;
+    case 'climb': if(frame-lastStep<8) return; lastStep=frame; tone(300,0.03,'triangle',0.045); break;
+    case 'death': tone(420,0.5,'sawtooth',0.2,55); noise(0.4,0.13); break;
+    case 'level': tone(523,0.1,'square',0.16); tone(659,0.1,'square',0.16,0,0.09); tone(784,0.14,'square',0.16,0,0.18); break;
+    case 'win':   [523,659,784,1046].forEach((f,i)=>tone(f,0.14,'square',0.18,0,i*0.11)); break;
+    case '1up':   [784,988,1319,1568].forEach((f,i)=>tone(f,0.12,'triangle',0.2,0,i*0.07)); break;
+  }
+}
+function toggleMute(){ muted=!muted; try{ if(typeof localStorage!=='undefined') localStorage.setItem('pixelrunner.mute', muted?'1':'0'); }catch(e){} }
+
+// ---------- input ----------
+const keys = {};
+const BLOCK = new Set(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' ','Spacebar']);
+let pendingDig = null;   // { dir, ttl } — buffered so a dig on the run isn't lost before grid-align
+
+// Letter keys are matched by e.code (physical key), NOT e.key — so Z/X/WASD work on any
+// keyboard layout. On a Cyrillic layout the Z key reports e.key==='я', which would never
+// match 'z'; e.code stays 'KeyZ'. Arrows use e.key (layout-independent already).
+addEventListener('keydown', e=>{
+  if(BLOCK.has(e.key)) e.preventDefault();
+  audioUnlock();
+  if(e.code==='KeyM'){ toggleMute(); return; }
+  if(state==='title' && (e.key==='Enter'||e.key===' ')){ startGame(); return; }
+  if((state==='over'||state==='win') && e.key==='Enter'){ startGame(); return; }
+  if(state!=='play') return;
+  if(e.code==='KeyP'){ paused=!paused; return; }              // pause
+  if(e.code==='KeyR'){ paused=false; loadLevel(levelIdx); banner=100; return; } // restart level
+  if(readyTimer>0){ readyTimer=0; return; }                   // any key skips the READY beat
+  keys[e.key]=true;
+  const c=e.code;
+  if(c==='KeyA') keys.ArrowLeft=true;
+  if(c==='KeyD') keys.ArrowRight=true;
+  if(c==='KeyW') keys.ArrowUp=true;
+  if(c==='KeyS') keys.ArrowDown=true;
+  if(!e.repeat){
+    if(c==='KeyZ') pendingDig={ dir:-1, ttl:DIG_BUFFER };
+    if(c==='KeyX') pendingDig={ dir: 1, ttl:DIG_BUFFER };
+  }
+});
+addEventListener('keyup', e=>{
+  keys[e.key]=false;
+  const c=e.code;
+  if(c==='KeyA') keys.ArrowLeft=false;
+  if(c==='KeyD') keys.ArrowRight=false;
+  if(c==='KeyW') keys.ArrowUp=false;
+  if(c==='KeyS') keys.ArrowDown=false;
+});
+CV.addEventListener('mousedown', ()=>CV.focus());
+
+// ---------- game control ----------
+function startGame(){ levelIdx=0; lives=3; score=0; paused=false; loadLevel(0); banner=100; state='play'; if(typeof CV.focus==='function')CV.focus(); }
+function nextLevel(){
+  score += 250;                                   // level-clear bonus
+  if(levelIdx+1 < LEVELS.length){ levelIdx++; loadLevel(levelIdx); banner=100; state='play'; sfx('level'); }
+  else { saveHi(); state='win'; sfx('win'); }
+}
+
+// ---------- update ----------
+function update(){
+  frame++;
+  if(flash>0) flash--;
+  if(shake>0) shake--;
+  if(banner>0) banner--;
+  if(lifeMsg>0) lifeMsg--;
+  if(state!=='play' || paused) return;
+
+  // "READY?" beat: the whole world holds still so the player can read the level
+  if(readyTimer>0){ readyTimer--; return; }
+
+  if(graceTimer>0) graceTimer--;
+
+  // player
+  moveActor(player, { left:keys.ArrowLeft, right:keys.ArrowRight, up:keys.ArrowUp, down:keys.ArrowDown });
+  if(player.anim==='run') sfx('step'); else if(player.anim==='climb') sfx('climb');
+  // buffered dig: keep trying until it lands (player grid-aligns) or the window expires
+  if(pendingDig){ if(doDig(pendingDig.dir) || --pendingDig.ttl<=0) pendingDig=null; }
+
+  // collect gold
+  const pc=Math.round(player.x/T), pr=Math.round(player.y/T);
+  if(gold[pr] && gold[pr][pc]){ gold[pr][pc]=false; goldCount--; score+=100; flash=6; fx(pc*BT+7, pr*BT+7, 12, SPARK, 2.4); sfx('gold'); }
+  if(goldCount===0 && !revealed) revealExit();
+  // optional 1UP: grab the heart for a life, or just head for the exit
+  if(bonus && bonus.c===pc && bonus.r===pr){
+    lives=Math.min(MAX_LIVES, lives+1); score+=250; bonus=null; lifeMsg=70; flash=8;
+    fx(pc*BT+7, pr*BT+7, 14, SPARK, 2.6); sfx('1up');
+  }
+
+  // enemies: move, pick up loose gold (guards carry it until trapped), collide with player
+  enemies.forEach(e=>{
+    updateEnemy(e);
+    const ec=Math.round(e.x/T), er=Math.round(e.y/T);
+    if(!e.trapped && !e.carry && gold[er] && gold[er][ec]){ gold[er][ec]=false; e.carry=true; }  // goldCount unchanged -> exit stays shut until it's dropped & collected
+    if(!e.trapped && ec===pc && er===pr){ killPlayer(); }
+  });
+
+  updateHoles();
+  updateParticles();
+
+  // escaped through the top
+  if(revealed && Math.round(player.y/T)<=1) nextLevel();
+}
+
+// ---------- rendering ----------
+// Playfield -> low-res offscreen buffer (BT=15 px tiles) -> blitted ×2 nearest-neighbor, so
+// every element shares ONE pixel grid. HUD/overlays/bezel are drawn on the main canvas full-res.
+const BUF = document.createElement('canvas');
+BUF.width = W*BT; BUF.height = H*BT;
+const bx = BUF.getContext('2d');
+bx.imageSmoothingEnabled = false;
+
+// ---- particles (juice) ----
+const DUST  = ['#8a5a3a','#6e4326', COL.brickB, COL.mortar];
+const SPARK = [COL.goldHi, COL.goldA, '#ffffff'];
+function fx(px,py,n,cols,up){
+  for(let i=0;i<n;i++) particles.push({
+    x:px, y:py,
+    vx:(Math.random()-0.5)*2.6,
+    vy:-Math.random()*(up||1.6)-0.2,
+    life:12+(Math.random()*10|0),
+    col:cols[(Math.random()*cols.length)|0]
+  });
+  if(particles.length>240) particles.splice(0, particles.length-240);
+}
+function updateParticles(){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.x+=p.vx; p.y+=p.vy; p.vy+=0.14; p.life--;
+    if(p.life<=0) particles.splice(i,1);
+  }
+}
+
+function drawSprite(mat, pal, realX, realY, face){    // realX/Y in playfield px, quantized to buffer px
+  const w = mat[0].length;
+  const ox = Math.round(realX/S) + ((BT - w)>>1);     // centre horizontally in the tile
+  const oy = Math.round(realY/S) + (BT - mat.length); // feet at tile bottom
+  for(let r=0;r<mat.length;r++){
+    const row=mat[r];
+    for(let c=0;c<w;c++){
+      const ch=row[c]; if(ch==='.'||ch===' ') continue;
+      bx.fillStyle = pal[ch]||'#fff';
+      bx.fillRect(ox + (face<0 ? w-1-c : c), oy+r, 1, 1);
+    }
+  }
+}
+
+// tile painters — buffer coords, 15x15, integer 1px detail with shading ramps
+function drawBrick(x,y){
+  bx.fillStyle=COL.brickA; bx.fillRect(x,y,15,15);
+  bx.fillStyle=COL.brickHi; bx.fillRect(x,y,15,1);  bx.fillRect(x,y+8,15,1);   // course top lights
+  bx.fillStyle=COL.brickB;  bx.fillRect(x,y+6,15,1); bx.fillRect(x,y+14,15,1); // course bottoms
+  bx.fillStyle=COL.mortar;
+  bx.fillRect(x,y+7,15,1);                                    // horizontal joint
+  bx.fillRect(x+7,y,1,7);                                     // upper course joint
+  bx.fillRect(x+3,y+8,1,7); bx.fillRect(x+11,y+8,1,7);        // lower course joints (staggered)
+}
+function drawConcrete(x,y){
+  bx.fillStyle=COL.conc;   bx.fillRect(x,y,15,15);
+  bx.fillStyle=COL.concHi; bx.fillRect(x,y,15,1);  bx.fillRect(x,y,1,15);      // top+left bevel light
+  bx.fillStyle=COL.concLo; bx.fillRect(x,y+14,15,1); bx.fillRect(x+14,y,1,15); // bottom+right bevel dark
+  bx.fillStyle=COL.concHi; bx.fillRect(x+3,y+3,2,2); bx.fillRect(x+10,y+3,2,2);
+                           bx.fillRect(x+3,y+10,2,2); bx.fillRect(x+10,y+10,2,2);
+  bx.fillStyle=COL.concLo; bx.fillRect(x+4,y+4,1,1); bx.fillRect(x+11,y+4,1,1);
+                           bx.fillRect(x+4,y+11,1,1); bx.fillRect(x+11,y+11,1,1);
+}
+function drawLadder(x,y){
+  bx.fillStyle=COL.ladderLo; bx.fillRect(x+3,y,3,15); bx.fillRect(x+9,y,3,15);   // rail shadow (rounded)
+  bx.fillStyle=COL.ladder;   bx.fillRect(x+3,y,2,15); bx.fillRect(x+9,y,2,15);   // rail body
+  bx.fillStyle=COL.ladderHi; bx.fillRect(x+3,y,1,15); bx.fillRect(x+9,y,1,15);   // left highlight
+  bx.fillStyle=COL.ladder;   bx.fillRect(x+5,y+3,4,2); bx.fillRect(x+5,y+10,4,2);// rungs
+  bx.fillStyle=COL.ladderHi; bx.fillRect(x+5,y+3,4,1); bx.fillRect(x+5,y+10,4,1);// rung highlight
+}
+function drawRope(x,y){
+  bx.fillStyle=COL.ropeLo; bx.fillRect(x,y+2,15,3);
+  bx.fillStyle=COL.rope;   bx.fillRect(x,y+2,15,2);
+  bx.fillStyle=COL.ropeHi; bx.fillRect(x,y+2,15,1);
+  bx.fillStyle=COL.ropeLo; for(let i=1;i<15;i+=3) bx.fillRect(x+i,y+3,1,2);      // twist marks
+}
+function drawGold(x,y){
+  const t=(frame>>3 & 1)?0:1;                                // 1px bob on the pixel grid
+  bx.fillStyle=COL.goldC;  bx.fillRect(x+3,y+5+t,9,7);        // ingot base (dark facet)
+  bx.fillStyle=COL.goldB;  bx.fillRect(x+3,y+5+t,9,5);
+  bx.fillStyle=COL.goldA;  bx.fillRect(x+3,y+5+t,9,3);        // lit top face
+  bx.fillStyle=COL.goldHi; bx.fillRect(x+5,y+6+t,3,1);        // shine
+  if((frame>>3)%6===0){ bx.fillStyle='#fff'; bx.fillRect(x+11,y+4+t,1,1); }     // sparkle
+}
+function drawHeart(cx,cy){          // 1UP bonus, pulses
+  const t=(frame>>3&1), x=cx+3, y=cy+3+(t?0:1);
+  bx.fillStyle='#8a1020';           // silhouette
+  bx.fillRect(x+1,y,3,1); bx.fillRect(x+5,y,3,1); bx.fillRect(x,y+1,9,3);
+  bx.fillRect(x+1,y+4,7,1); bx.fillRect(x+2,y+5,5,1); bx.fillRect(x+3,y+6,3,1); bx.fillRect(x+4,y+7,1,1);
+  bx.fillStyle=t?'#ff5f7a':'#e8455f';   // body
+  bx.fillRect(x+1,y+1,3,1); bx.fillRect(x+5,y+1,3,1); bx.fillRect(x+1,y+2,7,2);
+  bx.fillRect(x+2,y+4,5,1); bx.fillRect(x+3,y+5,3,1);
+  bx.fillStyle='#ffc0cb'; bx.fillRect(x+2,y+1,1,1); bx.fillRect(x+2,y+2,1,1);   // shine
+  if((frame>>3)%6===0){ bx.fillStyle='#fff'; bx.fillRect(x+8,y-1,1,1); }        // sparkle
+}
+
+function drawBackdrop(){
+  const g=bx.createLinearGradient(0,0,0,H*BT);               // dungeon gradient
+  g.addColorStop(0,COL.bgTop); g.addColorStop(1,COL.bgBot);
+  bx.fillStyle=g; bx.fillRect(0,0,W*BT,H*BT);
+  bx.fillStyle=COL.bgLine;                                   // faint stone lattice
+  for(let y=BT;y<H*BT;y+=BT) bx.fillRect(0,y,W*BT,1);
+  for(let x=BT;x<W*BT;x+=2*BT) bx.fillRect(x,0,1,H*BT);
+}
+
+function poseFor(a, set){
+  if(a.trapped)         return set.fall;
+  if(a.anim==='hang')   return set.hang;
+  if(a.anim==='fall')   return set.fall;
+  const f = frame + (a.phase||0);                            // per-guard offset; player has none
+  if(a.anim==='climb')  return set.climb[(f>>3) % set.climb.length];
+  if(a.anim==='run')    return set.run[(f>>2) % set.run.length];
+  return set.idle;                                           // idle
+}
+
+function drawScene(){
+  // ---- playfield into the low-res buffer ----
+  drawBackdrop();
+  for(let r=0;r<H;r++) for(let c=0;c<W;c++){
+    const t=cur[r][c]; if(t===' ') continue;
+    const x=c*BT, y=r*BT;
+    if(t==='#') drawBrick(x,y);
+    else if(t==='=') drawConcrete(x,y);
+    else if(t==='H') drawLadder(x,y);
+    else if(t==='-') drawRope(x,y);
+  }
+  for(let r=0;r<H;r++) for(let c=0;c<W;c++) if(gold[r][c]) drawGold(c*BT, r*BT);
+  if(bonus) drawHeart(bonus.c*BT, bonus.r*BT);
+  // gradual pit refill: over the last CLOSE frames the brick visibly regrows from the bottom
+  holes.forEach(h=>{
+    if(h.t >= CLOSE) return;
+    const grow = Math.min(BT, Math.ceil((1 - h.t/CLOSE) * BT));
+    const x=h.c*BT, y=h.r*BT;
+    bx.save(); bx.beginPath(); bx.rect(x, y+BT-grow, BT, grow); bx.clip();
+    drawBrick(x,y); bx.restore();
+    bx.fillStyle = (frame>>2 & 1) ? COL.brickHi : COL.mortar;   // growing front (telegraph)
+    bx.fillRect(x, y+BT-grow, BT, 1);
+  });
+
+  enemies.forEach(e=>{
+    if(e.blink>0 && (frame>>2 & 1)) return;    // flicker while re-entering from the top
+    drawSprite(poseFor(e,GUARD), ENEMY_PAL, e.x, e.y, e.face);
+    if(e.carry){ bx.fillStyle=COL.goldA; bx.fillRect(Math.round(e.x/S)+6, Math.round(e.y/S)+9, 3, 2);
+                 bx.fillStyle=COL.goldHi; bx.fillRect(Math.round(e.x/S)+6, Math.round(e.y/S)+9, 1, 1); }
+  });
+  drawSprite(poseFor(player,HERO), PLAYER_PAL, player.x, player.y, player.face);
+  for(const p of particles){ bx.fillStyle=p.col; bx.fillRect(p.x|0, p.y|0, 1, 1); }
+
+  // ---- composite onto the TV ----
+  ctx.fillStyle='#20222c'; roundRect(0,0,900,600,26); ctx.fill();
+  ctx.fillStyle='#0c0d12'; roundRect(10,10,880,580,22); ctx.fill();
+  ctx.fillStyle=COL.screen; roundRect(OX-6,OY-6,W*T+12,H*T+12,14); ctx.fill();
+  ctx.save();
+  roundRect(OX-6,OY-6,W*T+12,H*T+12,14); ctx.clip();
+  ctx.imageSmoothingEnabled=false;
+  const jx = shake>0 ? ((Math.random()*shake-shake/2)|0) : 0;   // screen shake
+  const jy = shake>0 ? ((Math.random()*shake-shake/2)|0) : 0;
+  ctx.drawImage(BUF, 0,0,W*BT,H*BT, OX+jx,OY+jy, W*T,H*T);      // ×2 nearest-neighbor upscale
+
+  // softened CRT: light scan-lines + gentle vignette
+  ctx.fillStyle='rgba(0,0,0,.08)';
+  for(let y=OY-6;y<OY+H*T+6;y+=3) ctx.fillRect(OX-6,y,W*T+12,1);
+  const vg=ctx.createRadialGradient(450,300,200,450,300,470);
+  vg.addColorStop(0,'rgba(0,0,0,0)'); vg.addColorStop(1,'rgba(0,0,0,.30)');
+  ctx.fillStyle=vg; ctx.fillRect(OX-6,OY-6,W*T+12,H*T+12);
+  if(flash>0){ ctx.fillStyle='rgba(120,255,240,'+(flash/60)+')'; ctx.fillRect(OX-6,OY-6,W*T+12,H*T+12); }
+  ctx.restore();
+
+  // little power LED
+  ctx.fillStyle = state==='play' ? '#59f18a' : '#f15959';
+  ctx.beginPath(); ctx.arc(870,300,5,0,7); ctx.fill();
+
+  drawHUD();
+  drawOverlay();
+}
+
+function drawHUD(){
+  ctx.textBaseline='alphabetic'; ctx.textAlign='left';
+  ctx.font='bold 15px "Courier New",monospace';
+  ctx.fillStyle='#8fe';    ctx.fillText('GOLD '+goldCount, OX+8, OY+20);
+  ctx.fillStyle='#ffd94a'; ctx.fillText('SCORE '+String(score).padStart(5,'0'), OX+150, OY+20);
+  ctx.fillStyle='#c9a3ff'; ctx.fillText('HI '+String(hiScore).padStart(5,'0'), OX+360, OY+20);
+  ctx.fillStyle='#e8455f'; ctx.fillText('LIVES '+'♥'.repeat(Math.min(MAX_LIVES,Math.max(0,lives))), OX+540, OY+20);
+  ctx.font='12px "Courier New",monospace';
+  ctx.fillStyle='#4b6';    ctx.fillText('LVL '+(levelIdx+1), OX+8, OY+H*T-8);
+  ctx.textAlign='right';
+  ctx.fillStyle=muted?'#a55':'#3a6';
+  ctx.fillText((muted?'MUTE':'♪')+'  P PAUSE  R RESTART', OX+W*T-8, OY+H*T-8);
+  ctx.textAlign='left';
+  if(revealed){
+    ctx.fillStyle=(frame>>4&1)?'#59f18a':'#2a7d4a';
+    ctx.font='bold 14px "Courier New",monospace'; ctx.textAlign='center';
+    ctx.fillText(bonus?'♥ GRAB THE HEART  ·  OR CLIMB OUT ▲':'▲ ESCAPE! CLIMB TO THE TOP ▲', 450, OY+H*T-8);
+    ctx.textAlign='left';
+  }
+  if(banner>0 && state==='play'){
+    ctx.save(); ctx.textAlign='center'; ctx.font='bold 30px "Courier New",monospace';
+    ctx.fillStyle=(frame>>3&1)?'#ffd94a':'#e0a72e';
+    ctx.fillText('LEVEL '+(levelIdx+1), 450, 130); ctx.restore();
+  }
+  if(readyTimer>0 && state==='play' && !paused){
+    ctx.save(); ctx.textAlign='center';
+    ctx.font='bold 44px "Courier New",monospace';
+    ctx.fillStyle=(frame>>3&1)?'#ffd94a':'#e0a72e';
+    ctx.fillText('READY?  '+Math.ceil(readyTimer/60), 450, 300);
+    ctx.font='14px "Courier New",monospace'; ctx.fillStyle='#8fe';
+    ctx.fillText('LOOK AROUND  ·  PRESS ANY KEY TO GO', 450, 336);
+    ctx.restore();
+  }
+  if(lifeMsg>0 && state==='play'){
+    ctx.save(); ctx.textAlign='center'; ctx.font='bold 26px "Courier New",monospace';
+    ctx.fillStyle=(frame>>2&1)?'#59f18a':'#8fe'; ctx.fillText('+1 LIFE!', 450, 175); ctx.restore();
+  }
+  if(paused && state==='play'){
+    ctx.save(); ctx.fillStyle='rgba(4,6,12,.55)'; ctx.fillRect(OX-6,OY-6,W*T+12,H*T+12);
+    ctx.textAlign='center'; ctx.font='bold 40px "Courier New",monospace';
+    ctx.fillStyle=(frame>>4&1)?'#8fe':'#356'; ctx.fillText('PAUSED', 450, 300);
+    ctx.font='14px "Courier New",monospace'; ctx.fillStyle='#4b6';
+    ctx.fillText('PRESS P TO RESUME', 450, 340); ctx.restore();
+  }
+}
+
+function bigText(lines){
+  ctx.save();
+  ctx.fillStyle='rgba(4,6,12,.78)'; ctx.fillRect(OX-6,OY-6,W*T+12,H*T+12);
+  ctx.textAlign='center';
+  let y=230;
+  lines.forEach(l=>{
+    ctx.font='bold '+l.s+'px "Courier New",monospace';
+    ctx.fillStyle=l.c; ctx.fillText(l.t,450,y); y+=l.s+14;
+  });
+  ctx.textAlign='left'; ctx.restore();
+}
+function drawOverlay(){
+  if(state==='title') bigText([
+    {t:'PIXEL  RUNNER', s:46, c:'#3fe6e6'},
+    {t:'8-BIT DIG & DASH', s:18, c:'#ffd94a'},
+    {t:'', s:6, c:'#fff'},
+    {t:'GRAB ALL THE GOLD, THEN CLIMB OUT', s:15, c:'#8fe'},
+    {t:'DIG HOLES TO TRAP THE GUARDS', s:15, c:'#8fe'},
+    {t:'', s:2, c:'#fff'},
+    {t:'← → MOVE   ↑ ↓ CLIMB   Z / X DIG', s:14, c:'#4b6'},
+    {t:'P PAUSE   R RESTART   M MUTE', s:12, c:'#396'},
+    {t:'HI '+String(hiScore).padStart(5,'0'), s:16, c:'#c9a3ff'},
+    {t:'PRESS ENTER', s:20, c:(frame>>4&1)?'#59f18a':'#2a7d4a'},
+  ]);
+  else if(state==='over') bigText([
+    {t:'GAME OVER', s:46, c:'#e8455f'},
+    {t:'SCORE '+score, s:20, c:'#ffd94a'},
+    {t:'HI '+hiScore, s:16, c:'#c9a3ff'},
+    {t:'PRESS ENTER TO RETRY', s:16, c:(frame>>4&1)?'#8fe':'#356'},
+  ]);
+  else if(state==='win') bigText([
+    {t:'YOU ESCAPED!', s:44, c:'#59f18a'},
+    {t:'ALL LEVELS CLEARED', s:18, c:'#ffd94a'},
+    {t:'FINAL SCORE '+score, s:20, c:'#8fe'},
+    {t:'HI '+hiScore, s:16, c:'#c9a3ff'},
+    {t:'PRESS ENTER TO PLAY AGAIN', s:16, c:(frame>>4&1)?'#8fe':'#356'},
+  ]);
+}
+function roundRect(x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath();
+}
+
+// ---------- responsive scaling + touch controls (stub-safe) ----------
+function fitCanvas(){
+  if(typeof window==='undefined') return;
+  const s = Math.min((window.innerWidth-16)/900, (window.innerHeight-70)/600, 1);
+  CV.style.width  = Math.round(900*s)+'px';
+  CV.style.height = Math.round(600*s)+'px';
+}
+function bindTouch(){
+  const dirs = { 'b-left':'ArrowLeft','b-right':'ArrowRight','b-up':'ArrowUp','b-down':'ArrowDown' };
+  Object.keys(dirs).forEach(id=>{
+    const el = document.getElementById && document.getElementById(id);
+    if(!el || !el.addEventListener) return;
+    const k = dirs[id];
+    const on  = e=>{ if(e&&e.preventDefault)e.preventDefault(); audioUnlock();
+                     if(state!=='play'){ startGame(); return; }
+                     if(readyTimer>0){ readyTimer=0; return; }   // tap skips the READY beat
+                     keys[k]=true; };
+    const off = e=>{ if(e&&e.preventDefault)e.preventDefault(); keys[k]=false; };
+    el.addEventListener('touchstart',on,{passive:false}); el.addEventListener('touchend',off);
+    el.addEventListener('mousedown',on); el.addEventListener('mouseup',off); el.addEventListener('mouseleave',off);
+  });
+  [['b-digL',-1],['b-digR',1]].forEach(pair=>{
+    const el = document.getElementById && document.getElementById(pair[0]);
+    if(!el || !el.addEventListener) return;
+    const on = e=>{ if(e&&e.preventDefault)e.preventDefault(); audioUnlock();
+                    if(state!=='play'){ startGame(); return; }
+                    if(readyTimer>0){ readyTimer=0; return; }
+                    pendingDig={dir:pair[1],ttl:DIG_BUFFER}; };
+    el.addEventListener('touchstart',on,{passive:false}); el.addEventListener('mousedown',on);
+  });
+  if(CV.addEventListener) CV.addEventListener('touchstart', e=>{ audioUnlock(); if(state!=='play'){ if(e&&e.preventDefault)e.preventDefault(); startGame(); } }, {passive:false});
+}
+if(typeof window!=='undefined') addEventListener('resize', fitCanvas);
+fitCanvas(); bindTouch();
+
+// ---------- main loop (fixed 60Hz logic) ----------
+let last=performance.now(), acc=0; const STEP=1000/60;
+function loop(now){
+  acc += now-last; last=now;
+  let guard=0;
+  while(acc>=STEP && guard++<5){ update(); acc-=STEP; }
+  if(acc>200) acc=0;
+  drawScene();
+  requestAnimationFrame(loop);
+}
+loadLevel(0);
+CV.focus();
+requestAnimationFrame(loop);
+</script>
